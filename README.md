@@ -93,3 +93,5 @@ func main() {
 	conn.ExitAndClose()
 }
 ```
+
+To bound the TCP connect and the authentication by your own deadline, use `eslgo.DefaultInboundOptions` with `DialContext(ctx, address)` instead of `Dial`.

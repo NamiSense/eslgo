@@ -45,7 +45,14 @@ func Dial(address, password string, onDisconnect func()) (*Conn, error) {
 
 // Dial - Connects to FreeSWITCH ESL on the address with the provided options. Returns the connection and any errors encountered
 func (opts InboundOptions) Dial(address string) (*Conn, error) {
-	c, err := net.Dial(opts.Network, address)
+	return opts.DialContext(context.Background(), address)
+}
+
+// DialContext - Like Dial, but ctx bounds the TCP connect and the authentication, so a host that drops
+// packets cannot hang the caller for the OS connect timeout. AuthTimeout still applies. When ctx ends
+// first, the error is ctx.Err().
+func (opts InboundOptions) DialContext(ctx context.Context, address string) (*Conn, error) {
+	c, err := (&net.Dialer{}).DialContext(ctx, opts.Network, address)
 	if err != nil {
 		return nil, err
 	}
@@ -60,6 +67,9 @@ func (opts InboundOptions) Dial(address string) (*Conn, error) {
 	// First auth
 	authCtx, cancel := context.WithTimeout(connection.runningContext, opts.AuthTimeout)
 	defer cancel()
+	// Without this, the auth wait would ignore ctx and only stop at AuthTimeout.
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
 
 	// Map reads guarded against (*Conn).close()
 	connection.responseChanMutex.RLock()
@@ -80,11 +90,19 @@ func (opts InboundOptions) Dial(address string) (*Conn, error) {
 	case <-authCtx.Done():
 		connection.responseChanMutex.RUnlock()
 		notifyPreAuthDisconnect()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, authCtx.Err()
 	}
 
 	err = connection.doAuth(authCtx, command.Auth{Password: opts.Password})
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// The caller's deadline is over: a graceful exit would wait up to ExitTimeout more.
+			notifyPreAuthDisconnect()
+			return nil, ctxErr
+		}
 		// Try to gracefully disconnect, we have the wrong password.
 		connection.ExitAndClose()
 		if opts.OnDisconnect != nil {

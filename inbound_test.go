@@ -185,3 +185,124 @@ func TestInboundDial_CloseRightAfterSuccessfulAuth(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestInboundDialContext_ContextBoundsAuthWait(t *testing.T) {
+	listener := listenTCP(t)
+	defer listener.Close()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		<-done
+	}()
+
+	opts := DefaultInboundOptions
+	opts.AuthTimeout = time.Minute
+	opts.Logger = NilLogger{}
+	disconnected := make(chan struct{})
+	opts.OnDisconnect = func() { close(disconnected) }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	conn, err := opts.DialContext(ctx, listener.Addr().String())
+
+	assert.Nil(t, conn)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, context.DeadlineExceeded))
+	assert.Less(t, time.Since(started), time.Second)
+	assertOnDisconnect(t, disconnected)
+}
+
+func TestInboundDialContext_ContextBoundsAuthReply(t *testing.T) {
+	listener := listenTCP(t)
+	defer listener.Close()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// Ask for auth, then never answer it nor the exit command.
+		_, _ = conn.Write([]byte("Content-Type: auth/request\n\n"))
+		<-done
+	}()
+
+	opts := DefaultInboundOptions
+	opts.AuthTimeout = time.Minute
+	opts.Logger = NilLogger{}
+	disconnected := make(chan struct{})
+	opts.OnDisconnect = func() { close(disconnected) }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	conn, err := opts.DialContext(ctx, listener.Addr().String())
+
+	assert.Nil(t, conn)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, context.DeadlineExceeded))
+	assert.Less(t, time.Since(started), time.Second)
+	assertOnDisconnect(t, disconnected)
+}
+
+func TestInboundDialContext_CancelledBeforeCall(t *testing.T) {
+	listener := listenTCP(t)
+	defer listener.Close()
+
+	opts := DefaultInboundOptions
+	opts.AuthTimeout = time.Minute
+	opts.Logger = NilLogger{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	started := time.Now()
+	conn, err := opts.DialContext(ctx, listener.Addr().String())
+
+	assert.Nil(t, conn)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, context.Canceled))
+	assert.Less(t, time.Since(started), time.Second)
+}
+
+func TestInboundDialContext_Success(t *testing.T) {
+	listener := listenTCP(t)
+	defer listener.Close()
+
+	go func() {
+		serverConn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer serverConn.Close()
+		if _, err := serverConn.Write([]byte("Content-Type: auth/request\r\n\r\n")); err != nil {
+			return
+		}
+		reader := bufio.NewReader(serverConn)
+		if _, err := reader.ReadString('\n'); err != nil {
+			return
+		}
+		if _, err := serverConn.Write([]byte("Content-Type: command/reply\r\nReply-Text: +OK accepted\r\n\r\n")); err != nil {
+			return
+		}
+		_, _ = reader.ReadString('\n')
+	}()
+
+	opts := DefaultInboundOptions
+	opts.AuthTimeout = 2 * time.Second
+	opts.Logger = NilLogger{}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := opts.DialContext(ctx, listener.Addr().String())
+	require.NoError(t, err)
+	require.NotNil(t, conn)
+	conn.Close()
+}
