@@ -45,18 +45,64 @@ func Dial(address, password string, onDisconnect func()) (*Conn, error) {
 
 // Dial - Connects to FreeSWITCH ESL on the address with the provided options. Returns the connection and any errors encountered
 func (opts InboundOptions) Dial(address string) (*Conn, error) {
-	c, err := net.Dial(opts.Network, address)
+	return opts.DialContext(context.Background(), address)
+}
+
+// DialContext - Like Dial, but ctx bounds the TCP connect and the authentication, so a host that drops
+// packets cannot hang the caller for the OS connect timeout. AuthTimeout still applies. When ctx ends
+// first, the error is ctx.Err().
+func (opts InboundOptions) DialContext(ctx context.Context, address string) (*Conn, error) {
+	c, err := (&net.Dialer{}).DialContext(ctx, opts.Network, address)
 	if err != nil {
 		return nil, err
 	}
 	connection := newConnection(c, false, opts.Options)
+	notifyPreAuthDisconnect := func() {
+		connection.Close()
+		if opts.OnDisconnect != nil {
+			go opts.OnDisconnect()
+		}
+	}
 
 	// First auth
-	<-connection.responseChannels[TypeAuthRequest]
 	authCtx, cancel := context.WithTimeout(connection.runningContext, opts.AuthTimeout)
+	defer cancel()
+	// Without this, the auth wait would ignore ctx and only stop at AuthTimeout.
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+
+	// Map reads guarded against (*Conn).close()
+	connection.responseChanMutex.RLock()
+	select {
+	case _, ok := <-connection.responseChannels[TypeAuthRequest]:
+		connection.responseChanMutex.RUnlock()
+		if !ok {
+			notifyPreAuthDisconnect()
+			return nil, fmt.Errorf("connection closed before auth request")
+		}
+	case response, ok := <-connection.responseChannels[TypeDisconnect]:
+		connection.responseChanMutex.RUnlock()
+		notifyPreAuthDisconnect()
+		if ok && response != nil {
+			return nil, fmt.Errorf("connection disconnected before auth request: %s", response.GetHeader("Error"))
+		}
+		return nil, fmt.Errorf("connection disconnected before auth request")
+	case <-authCtx.Done():
+		connection.responseChanMutex.RUnlock()
+		notifyPreAuthDisconnect()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, authCtx.Err()
+	}
+
 	err = connection.doAuth(authCtx, command.Auth{Password: opts.Password})
-	cancel()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// The caller's deadline is over: a graceful exit would wait up to ExitTimeout more.
+			notifyPreAuthDisconnect()
+			return nil, ctxErr
+		}
 		// Try to gracefully disconnect, we have the wrong password.
 		connection.ExitAndClose()
 		if opts.OnDisconnect != nil {
@@ -75,22 +121,29 @@ func (opts InboundOptions) Dial(address string) (*Conn, error) {
 }
 
 func (c *Conn) disconnectLoop(onDisconnect func()) {
+	// Map read guarded against (*Conn).close()
+	c.responseChanMutex.RLock()
 	select {
 	case <-c.responseChannels[TypeDisconnect]:
+		c.responseChanMutex.RUnlock()
 		c.Close()
 		if onDisconnect != nil {
 			onDisconnect()
 		}
 		return
 	case <-c.runningContext.Done():
+		c.responseChanMutex.RUnlock()
 		return
 	}
 }
 
 func (c *Conn) authLoop(auth command.Auth, authTimeout time.Duration) {
 	for {
+		// Map read guarded against (*Conn).close()
+		c.responseChanMutex.RLock()
 		select {
 		case <-c.responseChannels[TypeAuthRequest]:
+			c.responseChanMutex.RUnlock()
 			authCtx, cancel := context.WithTimeout(c.runningContext, authTimeout)
 			err := c.doAuth(authCtx, auth)
 			cancel()
@@ -103,6 +156,7 @@ func (c *Conn) authLoop(auth command.Auth, authTimeout time.Duration) {
 				c.logger.Info("Successfully authenticated %s\n", c.conn.RemoteAddr())
 			}
 		case <-c.runningContext.Done():
+			c.responseChanMutex.RUnlock()
 			return
 		}
 	}

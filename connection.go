@@ -290,13 +290,13 @@ func (c *Conn) receiveLoop() {
 		err := c.doMessage()
 		if err != nil {
 			c.logger.Warn("Error receiving message: %s\n", err.Error())
-			// when err.Error() is EOF we should trigger event to responseChannel and exit the loop
-			// because the connection is closed
-			if err.Error() == "EOF" {
-				// send signal to c.responseChannels[TypeDisconnect]
-				c.logger.Warn("Connection closed, stopping receive loop\n")
+			c.logger.Warn("Connection error, stopping receive loop\n")
+			c.responseChanMutex.RLock()
+			defer c.responseChanMutex.RUnlock()
+			disconnectCh, ok := c.responseChannels[TypeDisconnect]
+			if ok {
 				select {
-				case c.responseChannels[TypeDisconnect] <- &RawResponse{
+				case disconnectCh <- &RawResponse{
 					Headers: textproto.MIMEHeader{
 						"Content-Type": []string{TypeDisconnect},
 						"Error":        []string{err.Error()},
@@ -305,7 +305,6 @@ func (c *Conn) receiveLoop() {
 				}:
 				default:
 				}
-				return
 			}
 			break
 		}

@@ -13,7 +13,7 @@ eslgo was written from the ground up in idiomatic Go for use in our production p
 go get github.com/percipia/eslgo
 ```
 ```
-github.com/percipia/eslgo v1.5.0
+github.com/percipia/eslgo v1.5.4
 ```
 
 ## Overview
@@ -93,3 +93,5 @@ func main() {
 	conn.ExitAndClose()
 }
 ```
+
+To bound the TCP connect and the authentication by your own deadline, use `eslgo.DefaultInboundOptions` with `DialContext(ctx, address)` instead of `Dial`.
